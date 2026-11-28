@@ -249,6 +249,16 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
     }
   }
 
+  /** Runs `flows` as the calling future's (see `Flow.run`). */
+  private[io] def performFlows(flows: Array[gears.async.io.flow.Flow[?]])(using Async): Unit =
+    new FlowRun[I](this, flows).perform()
+
+  /** A queue of this pool's ops, for one future (see `Batch`). */
+  private[io] def newQueue(): OpQueue[I] = new OpQueue[I](this)
+
+  /** The worker the caller is on, or null. */
+  private[shareable] def currentWorker: PoolWorker | Null = workerOf(callerThread())
+
   /** Whether the future performing an op on `worker` now should yield first (see `Worker.opBudgetSpent`): for a pool
     * whose futures run on its workers, which is what the budget is for.
     */
@@ -302,21 +312,30 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
     val count = workerGroup.length
     var task: Runnable | Null = null
     var looks = count // each look that finds nothing to take was beaten to it by another thief
+    var soonest = 0L // until the first of what is to spare but not yet a thief's becomes one
     while task == null && looks > 0 do
       var most = 0
       var from: PoolWorker | Null = null
+      val now = System.nanoTime()
+      soonest = 0L
       var i = 1
       while i < count do
         val worker = workerGroup((thief.id + i) % count)
         val spare = worker.spare
-        if spare > most then
-          most = spare
-          from = worker
+        if spare > 0 then
+          val wait = worker.stealableIn(now)
+          if wait > 0 then
+            if soonest == 0L || wait < soonest then soonest = wait
+          else if spare > most then
+            most = spare
+            from = worker
         i += 1
       if from == null then looks = 0
       else
         task = from.takeHalfFor(thief)
         looks -= 1
+    // With nothing to take yet, the thief looks again when there first is, rather than wait to be called.
+    thief.stealAgainIn = if task == null then soonest else 0L
     task
   }
 
@@ -359,6 +378,17 @@ object WorkpoolScheduler {
     def parkUntilSettled()(using Async): Unit
 
     def clearTimeout(): Unit
+
+    /** In place of `parkUntilSettled`, for a performer that is not suspended (see `FlowRun`): `waiter` is told the op's
+      * outcome once it is settled, at once if it is already. Nothing is returned or thrown here: see `takeOutcome`.
+      */
+    def waitWith(waiter: gears.async.Listener[TimerHeapOp.Outcome]): Unit
+
+    /** After `waitWith`'s waiter was told: returns, or throws the op's failure, as `parkUntilSettled` does. */
+    def takeOutcome(): Unit
+
+    /** What a performer that is cancelled does to its op: whether that settled it. */
+    def cancelByPerformer(): Boolean
   }
 
   val SuccessUnit: Try[Unit] = Success(())

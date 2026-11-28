@@ -45,8 +45,11 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     // One task, or a pair, which most often work with each other, the worker comes to as soon as what it is running
     // lets go. A third behind them is worth another worker's while, and is what gets a thief called if what is
     // running keeps the worker.
-    val behindOthers = inbox.add(task) > 1
-    if behindOthers then askForThief()
+    val ahead = inbox.add(task)
+    // A few are the worker's own for a moment, to keep together futures that work with each other. A burst is
+    // shared at once: where each first waits is where its handle is listened for from then on, so a burst the
+    // worker began on alone would stay its own load for good.
+    if ahead > 1 then askForThief(backlog = ahead >= Worker.SharedBacklog)
   }
 
   /** For `thief`, a worker with nothing to do, on its own thread: a task of this worker's for it to run now, with half
@@ -57,10 +60,35 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
   /** How many tasks this worker has for a thief to take half of, read from any thread. */
   private[shareable] def spare: Int = inbox.spare
 
+  /** How long from `now` until a thief may take them (see `Inbox.stealableIn`), read from any thread. */
+  private[shareable] def stealableIn(now: Long): Long = inbox.stealableIn(now)
+
+  /** Set by the scheduler as this worker, with nothing to do, looks for a task to take and finds only what is not yet a
+    * thief's: in how many nanoseconds the first of it is, for the worker to look again then, or zero. Worker thread
+    * only.
+    */
+  private[shareable] var stealAgainIn = 0L
+
+  /** The deadline to wait until with nothing to do: the next timer's, or when there is first something to take from
+    * another worker, whichever is sooner; negative for neither.
+    */
+  private def idleDeadline(): Long = {
+    val timer = peekNextDeadline()
+    val again = stealAgainIn
+    if again <= 0 then timer
+    else
+      stealAgainIn = 0
+      val retry = TimerHeap.deadlineAfter(again)
+      if timer < 0 || retry - timer < 0 then retry else timer
+  }
+
   /** How many turns the worker has begun. Read by the pool's starvation monitor, to tell a worker that is not coming to
     * its inbox: written by the worker's thread only, and read there a look at a time, so it is not volatile.
     */
   private var turns = 0L
+
+  /** How many turns in a row went without asking the poller for events, a timer being due each time. */
+  private var pollsSkipped = 0
 
   private[shareable] def turnsBegun: Long = turns
 
@@ -129,8 +157,9 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     */
   private var thiefAsked = false
 
-  private def askForThief(): Unit =
-    inbox.declareSurplus()
+  private def askForThief(backlog: Boolean = true): Unit =
+    // Tasks only just given to the worker are its own for a moment (see `Inbox.stealableIn`): a backlog is not.
+    if backlog then inbox.declareBacklog() else inbox.declareSurplus()
     if !thiefAsked then
       thiefAsked = true
       callThief()
@@ -182,7 +211,10 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
   /** Worker thread only: continuations to run as soon as the listener resuming them has returned, ahead of the rest of
     * the timers and the inbox. Declared before `thread`, which reads it from the moment it starts.
     */
-  private val ready = new java.util.ArrayDeque[Continuation[?, ?]]
+  private val ready = new java.util.ArrayDeque[Runnable]
+
+  /** Worker thread only: `task` runs as a resumed future does, as soon as whatever is running now has returned. */
+  private[shareable] def runNext(task: Runnable): Unit = ready.addLast(task)
 
   private[shareable] def resumeNext[T, R](suspension: Suspension[T, R], value: T): Unit =
     ready.addLast(Continuation(suspension, value))
@@ -191,6 +223,12 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     * scheduler as the pool starts, and again each time the one before steps out (`stepOut`).
     */
   @volatile private[shareable] var driver: WorkerThread | Null = null
+
+  /** A new earliest deadline put there by the worker's own thread wakes nobody: that thread is not waiting on the
+    * poller, and reads the heap again before it next does.
+    */
+  override protected final def earliestChanged(): Unit =
+    if driver ne Thread.currentThread() then wake()
 
   /** Set by the scheduler before the worker is first driven: gives the worker another thread to drive it, as the
     * calling thread, which drove it, steps out. Throws if there is none to be had.
@@ -258,6 +296,12 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     */
   def performOp(op: Op)(using Async): Unit
 
+  /** Begins `op` without suspending anyone (see `BackendOp.beginOn`): whether it is done already. */
+  def beginOp(op: Op): Boolean = throw new UnsupportedOperationException("This worker's ops need a future to suspend")
+
+  /** After `beginOp` (see `BackendOp.endBegun`). */
+  def endOp(op: Op): Unit = ()
+
   /** As a task of this worker's: the report is made on its thread, where its own are. */
   override def reportLater(handle: Handle, read: Boolean): Unit =
     submit(() => handle.readiness(read).report(this, ReadinessOp.Unknown)): Unit
@@ -267,6 +311,23 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     Worker.DoAfter(this, TimerHeap.deadlineAfter(nanos), body)
 
   def isEmpty(): Boolean = inbox.isEmpty && ready.isEmpty() && !pollOnly
+
+  /** Whether the worker's thread is asking its poller for events. */
+  private var polling = false
+
+  /** For a future running on this worker's thread, in place of suspending to let the worker do it: asks the poller for
+    * the events it has now, without waiting, and has them reported, which settles the ops they are for and queues the
+    * futures those resume. It runs nothing. Not from within a report.
+    */
+  private[shareable] def lookForEvents(): Unit =
+    if !polling && (driver eq Thread.currentThread()) then
+      val wasPollOnly = pollOnly
+      pollOnly = true
+      polling = true
+      try guarded(waitForDeadline(peekNextDeadline()))
+      finally
+        polling = false
+        pollOnly = wasPollOnly
 
   /** A worker outlives what it runs, as event loops do: it can't be replaced, and its timers and inbox would be lost
     * with it. What a task throws, of any kind, is reported to the thread's uncaught exception handler, as it would be
@@ -367,12 +428,25 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
           if drives != drive || !runReady(drive) then return
           // Its own handles' events still get their turn, without waiting: there may be more to take.
           pollOnly = true
+          polling = true
           try guarded(waitForDeadline(peekNextDeadline()))
-          finally pollOnly = false
+          finally
+            polling = false
+            pollOnly = false
         else
-          parked = isEmpty()
-          try guarded(waitForDeadline(peekNextDeadline()))
-          finally parked = false
+          val deadline = idleDeadline()
+          // A timer already due is fired by the next turn, with no call to the system that would only say so; but its
+          // handles' events are asked for every few such turns, whatever timers come due meanwhile.
+          if deadline >= 0 && deadline - System.nanoTime() <= 0 && isEmpty() && pollsSkipped < Worker.PollsSkipped
+          then pollsSkipped += 1
+          else
+            pollsSkipped = 0
+            parked = isEmpty()
+            polling = true
+            try guarded(waitForDeadline(deadline))
+            finally
+              polling = false
+              parked = false
       thiefAsked = false
       opsThisRun = 0
     exited = true
@@ -386,6 +460,9 @@ object Worker {
 
   /** How many futures a worker keeps to resume itself before it shares half of them with a worker that has nothing. */
   inline val SharedBacklog = 4
+
+  /** How many turns in a row a worker with timers due goes without asking its poller for events. */
+  inline val PollsSkipped = 16
 
   final class DoAfter(val owner: Worker, val deadlineNow: Long, body: Runnable) extends TimerOp, Cancellable {
     @volatile private var cancelled = false

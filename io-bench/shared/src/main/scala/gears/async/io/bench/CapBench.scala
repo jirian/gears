@@ -276,8 +276,8 @@ object CapBench {
   /** The serving sides of `servers`, as one future over `Streams`, with an ordinary future for each client of
     * `clients`: what a server gains from serving all its connections in one future, its clients being someone else's.
     */
-  private def serveStreams(io: Io[ByteStreams], rounds: Int)(
-      servers: Seq[(io.ops.Readable, io.ops.Writable)],
+  private def serveStreams(io: Io[ByteStreams], rounds: Int, shards: Int = 1)(
+      allServers: Seq[(io.ops.Readable, io.ops.Writable)],
       clients: Seq[(io.ops.Readable, io.ops.Writable)]
   )(using Async.Spawn): List[Future[Unit]] = {
     import gears.async.io.flow.Streams
@@ -286,7 +286,8 @@ object CapBench {
       val buf = buffer(MessageSize)
       var left = rounds
     }
-    val server = Future {
+    val groups = allServers.zipWithIndex.groupBy(_._2 % shards).values.map(_.map(_._1)).toList
+    val servers0 = groups.map(servers => Future {
       val streams = Streams[Session](io)
       var live = servers.length
       for (in, out) <- servers do
@@ -303,7 +304,7 @@ object CapBench {
             case Failed(_, cause) => throw cause
             case other            => throw new IllegalStateException(s"$other")
       finally streams.close()
-    }
+    })
     val asking = clients.map((clientIn, clientOut) =>
       Future {
         val out = buffer(MessageSize)
@@ -319,7 +320,7 @@ object CapBench {
           i += 1
       }
     )
-    server :: asking.toList
+    servers0 ++ asking.toList
   }
 
   /** `chunks` chunks written to `out`, which `end` then ends, and read from `in` until its end. With GEARS_TRACE set,
@@ -460,6 +461,8 @@ object CapBench {
     val (listener, pairs) = connected(sockets, connections)
     timed(name, rounds.toLong * connections)(
       if batch == 2 then List(echoBatch(io, rounds)(pairs.map((client, server) => (server, server, client, client))))
+      else if batch == 6 then
+        serveStreams(io, rounds, shards = 4)(pairs.map((_, server) => (server, server)), pairs.map((client, _) => (client, client)))
       else if batch == 5 then
         serveStreams(io, rounds)(pairs.map((_, server) => (server, server)), pairs.map((client, _) => (client, client)))
       else if batch == 4 then
@@ -1398,6 +1401,8 @@ object CapBench {
       case "tcp-concurrent-serve"      => socketEcho(tcp(io), many, count(5_000), "tcp-concurrent-serve", batch = 5)
       case "unix-pingpong-serve"       => socketEcho(unix(io), 1, count(100_000), "unix-pingpong-serve", batch = 5)
       case "unix-concurrent-serve"     => socketEcho(unix(io), many, count(5_000), "unix-concurrent-serve", batch = 5)
+      case "tcp-concurrent-serve4"     => socketEcho(tcp(io), many, count(5_000), "tcp-concurrent-serve4", batch = 6)
+      case "unix-concurrent-serve4"    => socketEcho(unix(io), many, count(5_000), "unix-concurrent-serve4", batch = 6)
       case "tcp-pingpong-streamsall"   => socketEcho(tcp(io), 1, count(100_000), "tcp-pingpong-streamsall", batch = 4)
       case "tcp-concurrent-streamsall" =>
         socketEcho(tcp(io), many, count(5_000), "tcp-concurrent-streamsall", batch = 4)

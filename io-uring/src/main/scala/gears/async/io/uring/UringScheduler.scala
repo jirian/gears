@@ -260,6 +260,8 @@ final class UringWorker private[uring] (id: Int, owner: HandleOwner, ring: Ring,
 
   private val inFlight = scala.collection.mutable.LongMap.empty[Command]
   private val prepared = scala.collection.mutable.ArrayBuffer.empty[Command]
+
+  private[uring] def hasPrepared: Boolean = prepared.nonEmpty
   private val submitted = scala.collection.mutable.ArrayBuffer.empty[Command]
   // - commands that found the submission queue full, submitted again once a turn's submission has made room
   private val backlog = scala.collection.mutable.ArrayBuffer.empty[Command]
@@ -356,6 +358,63 @@ final class UringWorker private[uring] (id: Int, owner: HandleOwner, ring: Ring,
         }
       }
     } finally c.ended()
+  }
+
+  private[uring] def beginCommand(c: Command): Boolean = {
+    c.check()
+    c.begin(this)
+    var waits = false
+    try {
+      val handle = c.handle
+      handleOwner.check(handle)
+      handle.claimWork()
+      if !c.claimDirection() then {
+        handle.releaseWork()
+        throw Command.alreadyPending(c)
+      }
+      val performer = c.performerOf(this)
+      c.owner = performer
+      val turns = c.turns
+      if performer ne this then {
+        c.exposeNow()
+        if c.hasDeadline then c.holdTimerOn(this)
+        waits = true
+        performer.startTurn(c)
+      } else if turns != null && !turns.enter(c) then {
+        c.exposeNow()
+        if c.hasDeadline then c.holdTimerOn(this)
+        waits = true
+      } else {
+        var parked = false
+        val finished =
+          try c.doneAtOnce() || { parked = !c.readyToSubmit(); false }
+          catch {
+            case failure: Throwable =>
+              endUse(c)
+              throw failure
+          }
+        if finished then endUse(c)
+        else {
+          c.exposeNow()
+          if !parked then {
+            c.onRing(ring)
+            try submit(c)
+            catch {
+              case failure: Throwable =>
+                c.discardSubmission()
+                endUse(c)
+                throw failure
+            }
+          }
+          if c.hasDeadline then c.holdTimerOn(this)
+          waits = true
+        }
+      }
+    } finally {
+      c.begunWaiting = waits
+      if !waits then c.ended()
+    }
+    !waits
   }
 
   private def submit(c: Command): Unit = {

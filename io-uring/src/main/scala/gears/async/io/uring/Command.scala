@@ -71,6 +71,23 @@ private[uring] abstract class Command extends RepeatableAbstractTimerHeapOp, Uri
   final def performOn(performer: OpPerformer[UringWorker] & UringWorker)(using Async): Unit =
     performer.performCommand(this)
 
+  // - experiment: begun for a batch, with no future suspended; the take-back on a give-up does not wait for the kernel
+  private[uring] var begunWaiting = false
+
+  final override def beginOn(performer: OpPerformer[UringWorker] & UringWorker): Boolean =
+    performer.beginCommand(this)
+
+  final override def endBegun(): Unit =
+    if begunWaiting then {
+      begunWaiting = false
+      if !hasLetGo then {
+        wantOut = true
+        val worker = owner
+        if worker != null then worker.takeBack(this, performance)
+      }
+      ended()
+    }
+
   private var stage = Command.Stage.Idle
   private var entryId = 0L
   private var entry: Ptr[io_uring_sqe] = null
@@ -361,9 +378,9 @@ private[uring] trait Receiving extends Command {
 
   override def tryAtOnce(): Boolean = {
     val r = receiver
-    if r == null then directAtOnce()
+    if r == null then Ring.attempt(owner) && directAtOnce()
     else if r.hasQueued then fromQueue(r)
-    else if r.idle then directAtOnce()
+    else if r.idle then Ring.attempt(owner) && directAtOnce()
     else !r.armed && r.outcome(failing) && atEnd()
   }
 
@@ -467,7 +484,7 @@ private[uring] final class WriteFromBuffer(val handle: UringHandle, buf: ByteBuf
     io_uring_prep_write(sqe, fd, NativeBuffer.atPosition(b), b.remaining().toUInt, Results.currentPosition)
   }
 
-  override def tryAtOnce(): Boolean = !NonBlocking.write(fd, buf).isBlocked
+  override def tryAtOnce(): Boolean = Ring.attempt(owner) && !NonBlocking.write(fd, buf).isBlocked
 }
 
 private[uring] final class WriteFromBuffers(val handle: UringHandle, bufs: Array[ByteBuffer])
@@ -484,7 +501,7 @@ private[uring] final class WriteFromBuffers(val handle: UringHandle, bufs: Array
     io_uring_prep_writev(sqe, fd, header.vectors.asInstanceOf[Ptr[iovec]], count.toUInt, Results.currentPosition)
   }
 
-  override def tryAtOnce(): Boolean = !NonBlocking.writev(fd, bufs).isBlocked
+  override def tryAtOnce(): Boolean = Ring.attempt(owner) && !NonBlocking.writev(fd, bufs).isBlocked
 }
 
 // - a read waiting on a socket holds no buffer: it waits for readiness, and takes one as it reads, while the pool has

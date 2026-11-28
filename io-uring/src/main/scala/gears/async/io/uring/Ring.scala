@@ -81,8 +81,8 @@ private[uring] final class Ring(entries: Int, completions: Int) {
           else math.max(deadline - System.nanoTime(), 0L)
         if wait == 0 then {
           sleeping.set(false)
-          if io_uring_sq_ready(ring).toInt > 0 then res = io_uring_submit(ring)
-        } else res = io_uring_submit_and_wait(ring, wait)
+          if io_uring_sq_ready(ring).toInt > 0 then { Ring.count(); res = io_uring_submit(ring) }
+        } else { Ring.count(); res = io_uring_submit_and_wait(ring, wait) }
       }
     }
     sleeping.set(false)
@@ -97,7 +97,7 @@ private[uring] final class Ring(entries: Int, completions: Int) {
       res != -errno.ENOMEM
     then throw Ring.failure("Failed to submit to io_uring", res)
 
-  private def submitPrepared(): Int = if io_uring_sq_ready(ring).toInt > 0 then io_uring_submit(ring) else 0
+  private def submitPrepared(): Int = if io_uring_sq_ready(ring).toInt > 0 then { Ring.count(); io_uring_submit(ring) } else 0
 
   private def spinUntil(until: Long): Boolean = {
     var arrived = false
@@ -107,7 +107,7 @@ private[uring] final class Ring(entries: Int, completions: Int) {
       if state == 1 || signalled.get() then {
         arrived = true
         spinning = false
-      } else if state == 2 then io_uring_get_events(ring): Unit
+      } else if state == 2 then { Ring.count(); io_uring_get_events(ring): Unit }
       else if System.nanoTime() >= until then spinning = false
     }
     arrived
@@ -123,7 +123,7 @@ private[uring] final class Ring(entries: Int, completions: Int) {
   def collectNow(dispatch: (Long, Int) => Unit): Boolean =
     !closed && !reaping && {
       val state = io_uring_spin_check(ring)
-      if state == 2 then io_uring_get_events(ring): Unit
+      if state == 2 then { Ring.count(); io_uring_get_events(ring): Unit }
       if state != 0 then reap(dispatch)
       true
     }
@@ -155,6 +155,7 @@ private[uring] final class Ring(entries: Int, completions: Int) {
       var sqe = io_uring_get_sqe(ring)
       if sqe == null then {
         onSubmit()
+        Ring.count()
         val res = io_uring_submit(ring)
         afterSubmit()
         checkSubmitted(res)
@@ -211,6 +212,7 @@ private[uring] final class Ring(entries: Int, completions: Int) {
       if count < MaxBatch then
         if io_uring_cq_overflowing(ring) == 0 then more = false
         else {
+          Ring.count()
           val res = io_uring_get_events(ring)
           if res < 0 && res != -errno.EINTR && res != -errno.EAGAIN && res != -errno.EBUSY then
             throw Ring.failure("Failed to take completions from io_uring", res)
@@ -238,6 +240,23 @@ private[uring] final class Ring(entries: Int, completions: Int) {
 }
 
 private[uring] object Ring {
+
+  // - experiment: system calls counted with GEARS_IO_URING_COUNT set, printed as the program ends
+  val eager: Boolean = System.getenv("GEARS_IO_URING_EAGER") != "false"
+  val adaptive: Boolean = System.getenv("GEARS_IO_URING_EAGER") == "adaptive"
+  val counting: Boolean = System.getenv("GEARS_IO_URING_COUNT") != null
+  val enters = new java.util.concurrent.atomic.AtomicLong
+  val attempts = new java.util.concurrent.atomic.AtomicLong
+  inline def attempt(worker: UringWorker | Null): Boolean = {
+    if counting then attempts.incrementAndGet(): Unit
+    if adaptive then worker == null || !(worker.hasPrepared || worker.hasOtherWork) else eager
+  }
+  inline def count(): Unit = if counting then enters.incrementAndGet(): Unit
+  if counting then
+    Runtime.getRuntime.addShutdownHook(new Thread(() =>
+      System.err.println(s"uring-count enters ${enters.get()} attempts ${attempts.get()}")
+    ))
+
 
   // - ping-pong over a Unix socket: 13.7 µs without the spin, 7.4 µs with 20 µs (results/2026-11-16-backends)
   inline val SpinNanos = 20_000L

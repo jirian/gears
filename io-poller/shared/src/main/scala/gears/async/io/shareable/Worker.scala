@@ -273,7 +273,7 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
   /** Whether the worker has tasks to run or futures to resume besides the one its thread is running now. Worker thread
     * only.
     */
-  private[shareable] def hasOtherWork: Boolean = !inbox.isEmpty || !ready.isEmpty()
+  private[io] def hasOtherWork: Boolean = !inbox.isEmpty || !ready.isEmpty()
 
   /** For a future whose thread stepped out of this worker (`stepOut`), once what blocked has returned: suspends the
     * future, and resumes it on the worker, whichever thread drives it by then. Whatever the future's group says: it

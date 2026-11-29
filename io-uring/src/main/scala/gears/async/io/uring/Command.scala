@@ -201,6 +201,8 @@ private[uring] abstract class Command extends RepeatableAbstractTimerHeapOp, Uri
 
   private[uring] final def hasLetGo: Boolean = letGoState.get() eq Command.LetGo
 
+  override def released: Boolean = hasLetGo
+
   /** On its worker, once the kernel has let go and its use has ended: the performer gets `outcome`, unless the op was
     * settled otherwise first, when a success the performer then takes over its cancel or time limit.
     */

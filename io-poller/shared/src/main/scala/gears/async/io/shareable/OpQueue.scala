@@ -197,6 +197,18 @@ private[io] final class OpQueue[I <: Interface { type Op <: AsyncOp & ReentrantO
       if arrived.isEmpty() then Parking.parkUncancelled(arrival)
       takeArrived(worker())
     }
+    if OpQueue.waitsForRelease then {
+      i = 0
+      while i < ops.length do {
+        val op = ops(i).asInstanceOf[pool.Op]
+        while !op.released do pool.`yield`()
+        i += 1
+      }
+    }
     doneSize = 0
   }
+}
+
+object OpQueue {
+  val waitsForRelease: Boolean = System.getenv("GEARS_BATCH_RELEASE") != null
 }

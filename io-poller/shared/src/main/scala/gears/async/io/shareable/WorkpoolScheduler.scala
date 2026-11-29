@@ -403,6 +403,9 @@ object WorkpoolScheduler {
 
     /** What a performer that is cancelled does to its op: whether that settled it. */
     def cancelByPerformer(): Boolean
+
+    // - false while the backend may still use what the op was given, after it was settled
+    def released: Boolean = true
   }
 
   val SuccessUnit: Try[Unit] = Success(())

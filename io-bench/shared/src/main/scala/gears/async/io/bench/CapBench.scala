@@ -80,7 +80,7 @@ object CapBench {
     (workers, policy, Args(scenarios, scale, connections, repeat, serve))
   }
 
-  private inline val MessageSize = 64
+  private val MessageSize = Option(System.getenv("BENCH_MESSAGE")).fold(64)(_.toInt)
   private inline val Chunk = 64 * 1024
   private inline val Block = 4096
 
@@ -287,7 +287,7 @@ object CapBench {
       var left = rounds
     }
     val groups = allServers.zipWithIndex.groupBy(_._2 % shards).values.map(_.map(_._1)).toList
-    val servers0 = groups.map(servers => Future {
+    val servers0 = groups.zipWithIndex.map((servers, g) => gears.async.io.shareable.WorkpoolScheduler.placeOn(g)(Future {
       val streams = Streams[Session](io)
       var live = servers.length
       for (in, out) <- servers do
@@ -304,9 +304,9 @@ object CapBench {
             case Failed(_, cause) => throw cause
             case other            => throw new IllegalStateException(s"$other")
       finally streams.close()
-    })
-    val asking = clients.map((clientIn, clientOut) =>
-      Future {
+    }))
+    val asking = clients.zipWithIndex.map { case ((clientIn, clientOut), i) =>
+      gears.async.io.shareable.WorkpoolScheduler.placeOn(i % shards)(Future {
         val out = buffer(MessageSize)
         val in = buffer(MessageSize)
         val write = io.ops.write(clientOut, out)
@@ -318,8 +318,8 @@ object CapBench {
           in.clear()
           while in.hasRemaining() do io.perform(read)
           i += 1
-      }
-    )
+      })
+    }
     servers0 ++ asking.toList
   }
 
@@ -468,12 +468,12 @@ object CapBench {
       else if batch == 4 then
         List(echoStreams(io, rounds)(pairs.map((client, server) => (server, server, client, client))))
       else
-        pairs.flatMap((client, server) =>
+        pairs.zipWithIndex.flatMap { case ((client, server), i) => gears.async.io.shareable.WorkpoolScheduler.placeOn(i)(
           if flows then echoPairFlow(io, rounds)(server, server, client, client)
           else if batch == 3 then List(echoStreams(io, rounds)(Seq((server, server, client, client))))
           else if batch > 0 then List(echoBatch(io, rounds)(Seq((server, server, client, client))))
           else echoPair(io, rounds)(server, server, client, client)
-        )
+        )}
     )
     closeAll(io, pairs.flatMap((client, server) => Seq(client, server)) :+ listener)
     sockets.cleanup()

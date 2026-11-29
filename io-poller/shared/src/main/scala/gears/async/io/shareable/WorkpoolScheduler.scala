@@ -115,7 +115,7 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
 
   workerGroup.foreach { worker =>
     worker.onFatal = failFatally
-    worker.steal = () => stealFor(worker)
+    if !WorkpoolScheduler.pinned then worker.steal = () => stealFor(worker)
     worker.callThief = () => wakeThief(worker)
     worker.thiefWaits = () => anyParked(worker)
     worker.handOver = () => drive(worker)
@@ -299,8 +299,11 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
   /** Gives `body` to a worker to run, as `execute` does for a pool whose futures are its workers' tasks. */
   protected final def runOnWorker(body: Runnable): Unit =
     checkRunning()
+    val place = if WorkpoolScheduler.pinned then WorkpoolScheduler.placing.get().nn.intValue else -1
     val current = workerOf(callerThread())
-    if current != null then current.spawnLocal(body)
+    if place >= 0 then
+      if !workerGroup(place % workerGroup.length).submit(body) then throw new IllegalStateException("Scheduler has shut down")
+    else if current != null then current.spawnLocal(body)
     // The check alone can pass just before the workers leave.
     else if !nextWorker().submit(body) then throw new IllegalStateException("Scheduler has shut down")
 
@@ -366,6 +369,17 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
 }
 
 object WorkpoolScheduler {
+
+  val pinned: Boolean = System.getenv("GEARS_POOL_PIN") != null
+
+  private[io] val placing: ThreadLocal[Integer] = ThreadLocal.withInitial(() => Integer.valueOf(-1))
+
+  def placeOn[T](worker: Int)(body: => T): T = {
+    val before = placing.get()
+    placing.set(Integer.valueOf(worker))
+    try body
+    finally placing.set(before)
+  }
 
   trait AsyncOp extends TimerOp {
     def setTimeout(timeoutMillis: Long): Unit

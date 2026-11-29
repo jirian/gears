@@ -97,7 +97,7 @@ final class UringWorker private[uring] (id: Int, owner: HandleOwner, ring: Ring,
   // ---- the ring, its own thread's alone
 
   // - the thread that drives this worker now: one that stepped out of it to block is no longer
-  private def isCurrent: Boolean = pool.workerOfThread(Thread.currentThread()) eq this
+  private[uring] def isCurrent: Boolean = pool.workerOfThread(Thread.currentThread()) eq this
 
   // - ring work runs only on this worker: inbox tasks may be stolen, or moved by the starvation monitor
   private val ringTasks = new java.util.concurrent.ConcurrentLinkedQueue[Runnable]()

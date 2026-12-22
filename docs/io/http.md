@@ -88,7 +88,9 @@ These follow the review of 2026-10-29 (`../gears-jirian-docs/review-2026-10-29.m
   nothing; on Scala Native a cancellation costs about 250 µs (stack traces), and a read withdrawn from io_uring a system
   call, which is why the watch does not start with every request. Bytes that arrive meanwhile are the next request
   (pipelining) and stay buffered for it. A handler whose work must not stop halfway runs it with
-  `CompletionGroup.Unlinked`, or the server turns cancelling off (`Duration.Inf`).
+  `CompletionGroup.Unlinked`, or the server turns cancelling off (`Duration.Inf`). The end of the stream counts as the
+  client gone, as it does in Go: a client that shuts down its side and waits for the answer sends the same FIN as one
+  that left, and only a later write could tell them apart. A server whose clients half-close turns cancelling off.
 - **Typed path segments.** A pattern is read when compiling: `GET("/items/{id:Long}") { (req, p) => items.get(p.id) }`
   gives the handler a named tuple, so a misspelt name does not compile and a segment that does not decode is a 400.
   Go's `PathValue`, Ktor and Hummingbird take names as strings checked when running; axum and http4s are typed but

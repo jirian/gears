@@ -97,6 +97,45 @@ class AbandonedRequestSuite extends FunSuite {
     }
   }
 
+  private def sendHalfCloseAndRead(server: Server, raw: String)(using Io[DefaultCapabilities], Async): String = {
+    val stream = Tcp.connect("127.0.0.1", server.port)
+    try {
+      stream.write(ByteBuffer.wrap(raw.getBytes(StandardCharsets.ISO_8859_1)))
+      stream.shutdownOutput()
+      val out = new java.io.ByteArrayOutputStream()
+      val buf = ByteBuffer.allocate(4096)
+      var open = true
+      while open do {
+        buf.clear()
+        val n =
+          try stream.read(buf, 5.seconds)
+          catch case _: TimeoutException | _: IOException => -1
+        if n < 0 then open = false else out.write(buf.array(), 0, n)
+      }
+      new String(out.toByteArray, StandardCharsets.ISO_8859_1)
+    } finally stream.close()
+  }
+
+  test("a client that shuts down its side and waits has its slow handler cancelled, as one that left") {
+    val outcome = Promise[String]()
+    val inner = Promise[String]()
+    withServer(Routes(GET("/slow")(slow(400, outcome, inner)))) { server =>
+      val text = sendHalfCloseAndRead(server, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+      assertEquals(within(5.seconds)(outcome), "cancelled")
+      assert(!text.contains("done"), text)
+    }
+  }
+
+  test("with cancelAbandoned off, a client that shuts down its side and waits is answered") {
+    val outcome = Promise[String]()
+    val inner = Promise[String]()
+    withServer(Routes(GET("/slow")(slow(400, outcome, inner))), quiet.copy(cancelAbandoned = Duration.Inf)) { server =>
+      val text = sendHalfCloseAndRead(server, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+      assertEquals(within(5.seconds)(outcome), "finished")
+      assert(text.startsWith("HTTP/1.1 200 OK") && text.endsWith("done"), text)
+    }
+  }
+
   test("a slow handler whose client has sent the next request is not cancelled, and both are answered") {
     val outcome = Promise[String]()
     val inner = Promise[String]()
